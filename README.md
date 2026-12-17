@@ -10,7 +10,7 @@ for this plugin to work.
 This is especially useful when integrated with
 the [qbittorrent-grafana-dashboard](https://github.com/caseyscarborough/qbittorrent-grafana-dashboard).
 
-See it on [DockerHub](https://hub.docker.com/r/caseyscarborough/qbittorrent-exporter).
+Images are published to [GHCR](https://github.com/nerajchand/qbittorrent-exporter/pkgs/container/qbittorrent-exporter).
 
 ## Usage
 
@@ -23,7 +23,7 @@ docker run \
     -e QBITTORRENT_PASSWORD=password \
     -e QBITTORRENT_BASE_URL=http://localhost:8080 \
     -p 17871:17871 \
-    caseyscarborough/qbittorrent-exporter:latest
+    ghcr.io/nerajchand/qbittorrent-exporter:latest
 ```
 
 ## Parameters
