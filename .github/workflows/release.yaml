@@ -1,42 +1,150 @@
-name: Publish Release
+name: Release
+
+# On merge to the default branch: test, compute the next semver, push the
+# Docker image to GHCR, then create the git tag + GitHub Release.
+
 on:
-  release:
-    types: [ published ]
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  test:
+    if: |
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, '[ci skip]') &&
+      !contains(github.event.head_commit.message, '[no ci]') &&
+      !contains(github.event.head_commit.message, '[skip actions]')
+    uses: ./.github/workflows/build.yaml
+
   release:
-    name: Docker Hub Release
+    needs: test
     runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.vars.outputs.image }}
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine next version
+        id: release
+        run: |
+          set -euo pipefail
+          git fetch --tags --prune
+
+          # Skip if this commit was already released (e.g. a duplicate push
+          # event such as a branch rename).
+          if git tag --points-at "$GITHUB_SHA" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Commit already tagged; nothing to release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          # Highest semver tag overall (not just nearest ancestor)
+          LAST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          LAST_TAG=${LAST_TAG:-v0.0.0}
+          echo "Last tag: $LAST_TAG"
+          IFS=. read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"
+          MAJOR=${MAJOR:-0}; MINOR=${MINOR:-0}; PATCH=${PATCH:-0}
+
+          COMMIT_MSG=$(git log -1 --pretty=%B "$GITHUB_SHA")
+
+          # 1. PR labels (major / minor / patch) on the merged PR
+          BUMP=""
+          PR_NUMBER=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty' || true)
+          if [ -n "$PR_NUMBER" ]; then
+            LABELS=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER" --jq '.labels[].name' | tr '[:upper:]' '[:lower:]' || true)
+            echo "PR #$PR_NUMBER labels: $LABELS"
+            if   grep -qx 'major' <<< "$LABELS"; then BUMP=major
+            elif grep -qx 'minor' <<< "$LABELS"; then BUMP=minor
+            elif grep -qx 'patch' <<< "$LABELS"; then BUMP=patch
+            fi
+          fi
+
+          # 2. Conventional commits fallback, default patch
+          if [ -z "$BUMP" ]; then
+            if   grep -qE 'BREAKING[ _-]CHANGE|^[a-z]+(\(.+\))?!:' <<< "$COMMIT_MSG"; then BUMP=major
+            elif grep -qE '^feat(\(|:)' <<< "$COMMIT_MSG"; then BUMP=minor
+            else BUMP=patch
+            fi
+          fi
+          echo "Bump: $BUMP"
+
+          case $BUMP in
+            major) MAJOR=$((MAJOR+1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR+1)); PATCH=0 ;;
+            *)     PATCH=$((PATCH+1)) ;;
+          esac
+
+          echo "version=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
+          echo "minor=${MAJOR}.${MINOR}" >> "$GITHUB_OUTPUT"
+          echo "major=${MAJOR}" >> "$GITHUB_OUTPUT"
+
+      - name: Set lowercase image name
+        if: steps.release.outputs.skip != 'true'
+        id: vars
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - name: Set up JDK 17
-        uses: actions/setup-java@v2
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/setup-java@v4
         with:
           java-version: 17
-          distribution: 'adopt'
-      - name: Validate Gradle wrapper
-        uses: gradle/wrapper-validation-action@v1
-      - name: Run the Gradle package task
-        run: './gradlew installDist'
-      - name: Set up QEMU
+          distribution: temurin
+
+      - name: Build distribution (consumed by Dockerfile)
+        if: steps.release.outputs.skip != 'true'
+        run: ./gradlew installDist
+
+      - if: steps.release.outputs.skip != 'true'
         uses: docker/setup-qemu-action@v3
-      - name: Set up Docker Buildx
+      - if: steps.release.outputs.skip != 'true'
         uses: docker/setup-buildx-action@v3
-      - name: Login to Docker Hub
+
+      - if: steps.release.outputs.skip != 'true'
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@v3
-        with:
-          images: caseyscarborough/qbittorrent-exporter
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push multi-arch image
+        if: steps.release.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
           platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          push: true
+          tags: |
+            ${{ steps.vars.outputs.image }}:${{ steps.release.outputs.version }}
+            ${{ steps.vars.outputs.image }}:${{ steps.release.outputs.minor }}
+            ${{ steps.vars.outputs.image }}:${{ steps.release.outputs.major }}
+            ${{ steps.vars.outputs.image }}:latest
+          build-args: |
+            VERSION=v${{ steps.release.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create tag and GitHub Release
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          TAG="v${{ steps.release.outputs.version }}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest
